@@ -9,7 +9,6 @@ import os
 import re
 import json
 import subprocess
-import sys
 import tempfile
 import shutil
 
@@ -42,14 +41,18 @@ LABEL_COLORS = {
 MAX_LEN = 128
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
+# ── Google Drive model file ID (publicly shared zip) ────────
+# Your model folder is zipped and shared on Google Drive.
+# Replace with your actual file ID.
+GDRIVE_MODEL_ID = "12LiLIL_V1hHHg5grZmusKNq5A9b47JVk"
+
 # ── Model resolution ────────────────────────────────────────
 def resolve_model_path():
     """
     Determine the model path, checking these sources in order:
-    1. Local folder (in the repo)
-    2. Google Drive file ID (from st.secrets["gdrive_model_id"])
-    3. Hugging Face Hub repo ID (from st.secrets["hf_model_id"])
-    Returns the path to the model folder, or None if not found.
+    1. Local folder (inside the repo)
+    2. Google Drive download (using GDRIVE_MODEL_ID)
+    Returns the path to the model folder (or raises an error if not found).
     """
     # 1. Try local folder
     local_path = os.path.join(os.getcwd(), "bertweet_climate_final")
@@ -58,51 +61,33 @@ def resolve_model_path():
     ):
         return local_path
 
-    # 2. Google Drive download
-    gdrive_id = None
-    try:
-        gdrive_id = st.secrets["gdrive_model_id"]
-    except Exception:
-        pass
-    if gdrive_id:
-        st.info("Downloading model from Google Drive...")
-        with st.spinner("Downloading model (this may take a few minutes)..."):
-            zip_path = os.path.join(tempfile.gettempdir(), "model.zip")
-            extract_path = os.path.join(os.getcwd(), "downloaded_model")
-            subprocess.run(
-                [
-                    "gdown", f"https://drive.google.com/uc?id={gdrive_id}",
-                    "-O", zip_path,
-                ],
-                check=True,
-            )
-            shutil.unpack_archive(zip_path, extract_path)
-            os.remove(zip_path)
-        if os.path.isdir(extract_path):
-            # If the extracted folder contains 'bertweet_climate_final' subfolder,
-            # return that.
-            subfolders = [
-                name for name in os.listdir(extract_path)
-                if os.path.isdir(os.path.join(extract_path, name))
-            ]
-            if subfolders:
-                extract_path = os.path.join(extract_path, subfolders[0])
-            return extract_path
-        else:
-            st.error("Failed to extract model from Google Drive zip.")
+    # 2. Download from Google Drive
+    st.info("Downloading model from Google Drive (this may take a few minutes)...")
+    with st.spinner("Downloading model..."):
+        zip_path = os.path.join(tempfile.gettempdir(), "model.zip")
+        extract_parent = os.path.join(os.getcwd(), "downloaded_model")
+        os.makedirs(extract_parent, exist_ok=True)
 
-    # 3. Hugging Face Hub
-    hf_id = None
-    try:
-        hf_id = st.secrets["hf_model_id"]
-    except Exception:
-        pass
-    if hf_id:
-        st.info(f"Loading model from Hugging Face Hub: {hf_id}")
-        # The model will be cached, so we can just return the repo id.
-        return hf_id
+        # Use gdown to download the file
+        subprocess.run(
+            [
+                "gdown",
+                f"https://drive.google.com/uc?id={GDRIVE_MODEL_ID}",
+                "-O", zip_path,
+            ],
+            check=True,
+        )
+        shutil.unpack_archive(zip_path, extract_parent)
+        os.remove(zip_path)
 
-    return None
+    # The extracted folder might contain a subfolder (e.g. 'bertweet_climate_final')
+    # Let's find the model files
+    for root, dirs, files in os.walk(extract_parent):
+        if "config.json" in files:
+            return root
+
+    st.error("Could not locate model files after extraction. Please check the zip structure.")
+    st.stop()
 
 # ── Model loading (cached) ──────────────────────────────────
 @st.cache_resource
@@ -170,20 +155,11 @@ def predict(texts, tokenizer, model, temperature=1.0, batch_size=32):
             })
     return results
 
-# ── Sidebar: model selection ───────────────────────────────
+# ── Sidebar ────────────────────────────────────────────────
 st.sidebar.header("⚙️ Configuration")
-
+st.sidebar.write("Model will be loaded from Google Drive if not present locally.")
 model_path = resolve_model_path()
-if not model_path:
-    st.sidebar.error(
-        "No model found! Please either:\n\n"
-        "‑ Upload the model folder (`bertweet_climate_final`) to your GitHub repo, or\n"
-        "‑ Add a `gdrive_model_id` to Streamlit secrets with a public Google Drive file ID of the zipped model, or\n"
-        "‑ Add a `hf_model_id` to Streamlit secrets with a Hugging Face model hub ID."
-    )
-    st.stop()
-
-st.sidebar.success(f"Model source: {model_path}")
+st.sidebar.success(f"Model ready: {model_path}")
 tokenizer, model, temperature = load_model(model_path)
 
 # ── Main area: tabs ────────────────────────────────────────
