@@ -44,7 +44,7 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # !!! This is a Google Drive FOLDER ID (not a file)
 GDRIVE_FOLDER_ID = "12LiLIL_V1hHHg5grZmusKNq5A9b47JVk"
-
+GDRIVE_FOLDER_ID = "1HBeGMNUA82YXlYwFX1xXLRRviiOk--_X"
 # ── Helpers ─────────────────────────────────────────────────
 def download_gdrive_folder(folder_id, destination_dir):
     """
