@@ -1,6 +1,7 @@
 # app.py
 """
 Climate Tweet Sentiment Dashboard
+- Downloads model from Google Drive folder
 - Single / batch inference with temperature‑scaled confidence
 - Temporal sentiment trends (monthly) from a CSV with dates
 """
@@ -41,53 +42,66 @@ LABEL_COLORS = {
 MAX_LEN = 128
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# ── Google Drive model file ID (publicly shared zip) ────────
-# Your model folder is zipped and shared on Google Drive.
-# Replace with your actual file ID.
-GDRIVE_MODEL_ID = "12LiLIL_V1hHHg5grZmusKNq5A9b47JVk"
+# !!! This is a Google Drive FOLDER ID (not a file)
+GDRIVE_FOLDER_ID = "12LiLIL_V1hHHg5grZmusKNq5A9b47JVk"
 
-# ── Model resolution ────────────────────────────────────────
-def resolve_model_path():
+# ── Helpers ─────────────────────────────────────────────────
+def download_gdrive_folder(folder_id, destination_dir):
     """
-    Determine the model path, checking these sources in order:
-    1. Local folder (inside the repo)
-    2. Google Drive download (using GDRIVE_MODEL_ID)
-    Returns the path to the model folder (or raises an error if not found).
+    Download a Google Drive folder using gdown's --folder flag.
+    Returns the path where the folder contents are saved.
     """
-    # 1. Try local folder
-    local_path = os.path.join(os.getcwd(), "bertweet_climate_final")
-    if os.path.isdir(local_path) and any(
-        f in os.listdir(local_path) for f in ["pytorch_model.bin", "model.safetensors"]
-    ):
-        return local_path
-
-    # 2. Download from Google Drive
-    st.info("Downloading model from Google Drive (this may take a few minutes)...")
-    with st.spinner("Downloading model..."):
-        zip_path = os.path.join(tempfile.gettempdir(), "model.zip")
-        extract_parent = os.path.join(os.getcwd(), "downloaded_model")
-        os.makedirs(extract_parent, exist_ok=True)
-
-        # Use gdown to download the file
+    # gdown will create a subfolder named after the Google Drive folder
+    # We will move all contents to destination_dir
+    with tempfile.TemporaryDirectory() as tmpdir:
         subprocess.run(
             [
                 "gdown",
-                f"https://drive.google.com/uc?id={GDRIVE_MODEL_ID}",
-                "-O", zip_path,
+                "--folder",
+                f"https://drive.google.com/drive/folders/{folder_id}",
+                "-O", tmpdir,
             ],
             check=True,
+            capture_output=False,   # show progress
         )
-        shutil.unpack_archive(zip_path, extract_parent)
-        os.remove(zip_path)
+        # The downloaded files are inside tmpdir/<folder_name>/
+        # Find the folder with config.json
+        for root, dirs, files in os.walk(tmpdir):
+            if "config.json" in files:
+                # Move everything from root to destination_dir
+                for item in os.listdir(root):
+                    s = os.path.join(root, item)
+                    d = os.path.join(destination_dir, item)
+                    if os.path.isdir(s):
+                        shutil.copytree(s, d)
+                    else:
+                        shutil.copy2(s, d)
+                return destination_dir
+    raise RuntimeError("config.json not found in downloaded folder")
 
-    # The extracted folder might contain a subfolder (e.g. 'bertweet_climate_final')
-    # Let's find the model files
-    for root, dirs, files in os.walk(extract_parent):
-        if "config.json" in files:
-            return root
+def resolve_model_path():
+    """
+    Determine the model path.
+    1. Local cached folder
+    2. Download from Google Drive folder
+    """
+    # 1. Try local cache (for dev or after first download)
+    local_path = os.path.join(os.getcwd(), "model_cache")
+    if os.path.isdir(local_path) and os.path.exists(
+        os.path.join(local_path, "config.json")
+    ):
+        return local_path
 
-    st.error("Could not locate model files after extraction. Please check the zip structure.")
-    st.stop()
+    # 2. Download from Google Drive folder
+    st.info("Downloading model folder from Google Drive (this may take a few minutes)...")
+    with st.spinner("Downloading model..."):
+        os.makedirs(local_path, exist_ok=True)
+        try:
+            download_gdrive_folder(GDRIVE_FOLDER_ID, local_path)
+        except Exception as e:
+            st.error(f"Download failed: {e}")
+            st.stop()
+    return local_path
 
 # ── Model loading (cached) ──────────────────────────────────
 @st.cache_resource
@@ -157,12 +171,11 @@ def predict(texts, tokenizer, model, temperature=1.0, batch_size=32):
 
 # ── Sidebar ────────────────────────────────────────────────
 st.sidebar.header("⚙️ Configuration")
-st.sidebar.write("Model will be loaded from Google Drive if not present locally.")
 model_path = resolve_model_path()
 st.sidebar.success(f"Model ready: {model_path}")
 tokenizer, model, temperature = load_model(model_path)
 
-# ── Main area: tabs ────────────────────────────────────────
+# ── Tabs ───────────────────────────────────────────────────
 tab1, tab2, tab3 = st.tabs(["🎯 Single Tweet", "📁 Batch Upload", "📈 Temporal Dashboard"])
 
 with tab1:
@@ -180,7 +193,6 @@ with tab1:
                 for lbl, prob in res["probs"].items():
                     st.write(f"{lbl}: {prob*100:.1f}%")
             with col2:
-                # Bar chart of probabilities
                 fig, ax = plt.subplots()
                 labels = list(LABEL_MAP.values())
                 values = [res["probs"][l] for l in labels]
@@ -210,7 +222,6 @@ with tab2:
                 csv = out_df.to_csv(index=False).encode("utf-8")
                 st.download_button("Download results CSV", csv, "predictions.csv", "text/csv")
 
-                # Quick distribution
                 st.subheader("Predicted sentiment distribution")
                 dist = out_df["label"].value_counts().reset_index()
                 dist.columns = ["Sentiment", "Count"]
@@ -220,7 +231,7 @@ with tab2:
 
 with tab3:
     st.subheader("Temporal Sentiment Trends")
-    st.caption("Visualize how climate discourse changed over time (requires a CSV with a 'tweet' and 'date' column).")
+    st.caption("Upload a CSV with 'tweet' and 'date' columns to see monthly sentiment trends.")
     temporal_file = st.file_uploader("Upload CSV with 'tweet' and 'date' columns", type=["csv"], key="temporal")
     if temporal_file:
         df = pd.read_csv(temporal_file)
