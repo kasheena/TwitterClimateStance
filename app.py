@@ -8,6 +8,11 @@ Climate Tweet Sentiment Dashboard
 import os
 import re
 import json
+import subprocess
+import sys
+import tempfile
+import shutil
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -17,11 +22,11 @@ from scipy.special import softmax
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 import plotly.express as px
 
-# ── Page config ────────────────────────────────────────────
+# ── Page config ──────────────────────────────────────────────
 st.set_page_config(page_title="Climate Sentiment", layout="wide")
 st.title("🌍 Climate Tweet Sentiment Analyzer")
 
-# ── Constants ─────────────────────────────────────────────
+# ── Constants ───────────────────────────────────────────────
 LABEL_MAP = {
     0: "Skeptic/Denial",
     1: "Neutral",
@@ -37,10 +42,72 @@ LABEL_COLORS = {
 MAX_LEN = 128
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# ── Model loading (cached) ────────────────────────────────
+# ── Model resolution ────────────────────────────────────────
+def resolve_model_path():
+    """
+    Determine the model path, checking these sources in order:
+    1. Local folder (in the repo)
+    2. Google Drive file ID (from st.secrets["gdrive_model_id"])
+    3. Hugging Face Hub repo ID (from st.secrets["hf_model_id"])
+    Returns the path to the model folder, or None if not found.
+    """
+    # 1. Try local folder
+    local_path = os.path.join(os.getcwd(), "bertweet_climate_final")
+    if os.path.isdir(local_path) and any(
+        f in os.listdir(local_path) for f in ["pytorch_model.bin", "model.safetensors"]
+    ):
+        return local_path
+
+    # 2. Google Drive download
+    gdrive_id = None
+    try:
+        gdrive_id = st.secrets["gdrive_model_id"]
+    except Exception:
+        pass
+    if gdrive_id:
+        st.info("Downloading model from Google Drive...")
+        with st.spinner("Downloading model (this may take a few minutes)..."):
+            zip_path = os.path.join(tempfile.gettempdir(), "model.zip")
+            extract_path = os.path.join(os.getcwd(), "downloaded_model")
+            subprocess.run(
+                [
+                    "gdown", f"https://drive.google.com/uc?id={gdrive_id}",
+                    "-O", zip_path,
+                ],
+                check=True,
+            )
+            shutil.unpack_archive(zip_path, extract_path)
+            os.remove(zip_path)
+        if os.path.isdir(extract_path):
+            # If the extracted folder contains 'bertweet_climate_final' subfolder,
+            # return that.
+            subfolders = [
+                name for name in os.listdir(extract_path)
+                if os.path.isdir(os.path.join(extract_path, name))
+            ]
+            if subfolders:
+                extract_path = os.path.join(extract_path, subfolders[0])
+            return extract_path
+        else:
+            st.error("Failed to extract model from Google Drive zip.")
+
+    # 3. Hugging Face Hub
+    hf_id = None
+    try:
+        hf_id = st.secrets["hf_model_id"]
+    except Exception:
+        pass
+    if hf_id:
+        st.info(f"Loading model from Hugging Face Hub: {hf_id}")
+        # The model will be cached, so we can just return the repo id.
+        return hf_id
+
+    return None
+
+# ── Model loading (cached) ──────────────────────────────────
 @st.cache_resource
 def load_model(model_path: str):
-    """Load tokenizer, model, and calibration temperature (if present)."""
+    """Load tokenizer, model, and calibration temperature."""
     tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False, normalization=True)
     model = AutoModelForSequenceClassification.from_pretrained(
         model_path, ignore_mismatched_sizes=False
@@ -106,25 +173,18 @@ def predict(texts, tokenizer, model, temperature=1.0, batch_size=32):
 # ── Sidebar: model selection ───────────────────────────────
 st.sidebar.header("⚙️ Configuration")
 
-# Provide common paths – adjust as needed
-default_paths = [
-    "/mount/src/your-repo/bertweet_climate_final",
-    "/content/drive/MyDrive/MSDSP_453_NLP_Project/Data/bertweet_climate_final",
-    "/content/drive/MyDrive/MSDSP_453_NLP_Project/Data_Models/bertweet_climate_v2",
-    os.path.join(os.getcwd(), "bertweet_climate_final"),
-]
-existing = [p for p in default_paths if os.path.isdir(p)]
-model_path = st.sidebar.selectbox(
-    "Model folder",
-    options=existing if existing else default_paths,
-    index=0 if existing else 0,
-)
-if model_path and os.path.isdir(model_path):
-    tokenizer, model, temperature = load_model(model_path)
-    st.sidebar.success(f"Model loaded from {model_path}")
-else:
-    st.sidebar.error("Model folder not found. Enter a valid path.")
+model_path = resolve_model_path()
+if not model_path:
+    st.sidebar.error(
+        "No model found! Please either:\n\n"
+        "‑ Upload the model folder (`bertweet_climate_final`) to your GitHub repo, or\n"
+        "‑ Add a `gdrive_model_id` to Streamlit secrets with a public Google Drive file ID of the zipped model, or\n"
+        "‑ Add a `hf_model_id` to Streamlit secrets with a Hugging Face model hub ID."
+    )
     st.stop()
+
+st.sidebar.success(f"Model source: {model_path}")
+tokenizer, model, temperature = load_model(model_path)
 
 # ── Main area: tabs ────────────────────────────────────────
 tab1, tab2, tab3 = st.tabs(["🎯 Single Tweet", "📁 Batch Upload", "📈 Temporal Dashboard"])
@@ -191,14 +251,8 @@ with tab3:
         if not {"tweet", "date"}.issubset(df.columns):
             st.error("CSV must have 'tweet' and 'date' columns.")
         else:
-            # Convert date column to datetime
-            try:
-                df["date"] = pd.to_datetime(df["date"])
-            except Exception:
-                st.error("'date' column could not be parsed as datetime.")
-                st.stop()
+            df["date"] = pd.to_datetime(df["date"])
 
-            # Run inference (cache results for this file using st.cache_data)
             @st.cache_data(show_spinner=False)
             def get_predictions(tweets_series):
                 return predict(tweets_series.tolist(), tokenizer, model, temperature)
@@ -208,17 +262,14 @@ with tab3:
             pred_df = pd.DataFrame(preds)
             df = pd.concat([df.reset_index(drop=True), pred_df.drop(columns=["text"])], axis=1)
 
-            # Aggregate by month
             df["month"] = df["date"].dt.to_period("M").dt.to_timestamp()
             monthly = df.groupby(["month", "label"]).size().reset_index(name="count")
 
-            # Plot
             fig = px.line(monthly, x="month", y="count", color="label",
                           color_discrete_map=LABEL_COLORS,
                           title="Monthly tweet sentiment counts")
             fig.update_layout(xaxis_title="Month", yaxis_title="Number of tweets")
             st.plotly_chart(fig, use_container_width=True)
 
-            # Optionally show raw data
             with st.expander("Show aggregated data"):
                 st.dataframe(monthly)
