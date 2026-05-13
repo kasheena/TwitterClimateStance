@@ -7,3 +7,6 @@ torch>=1.10
 transformers>=4.30
 scipy
 gdown
+joblib
+imbalanced-learn
+scikit-learn
