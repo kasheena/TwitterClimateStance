@@ -1,9 +1,9 @@
 # app.py
 """
 Climate Tweet Sentiment Dashboard
-- Downloads model from Google Drive folder
-- Single / batch inference with temperature‑scaled confidence
-- Temporal sentiment trends (monthly) from a CSV with dates
+- Downloads a LinearSVC pipeline from Google Drive folder
+- Fast, reliable inference (no GPU required)
+- Temporal sentiment trends from CSV
 """
 
 import os
@@ -17,9 +17,8 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import streamlit as st
-import torch
+import joblib
 from scipy.special import softmax
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
 import plotly.express as px
 
 # ── Page config ──────────────────────────────────────────────
@@ -39,20 +38,16 @@ LABEL_COLORS = {
     2: "#1D9E75",
     3: "#378ADD",
 }
-MAX_LEN = 128
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# !!! This is a Google Drive FOLDER ID (not a file)
-GDRIVE_FOLDER_ID = "12LiLIL_V1hHHg5grZmusKNq5A9b47JVk"
-GDRIVE_FOLDER_ID = "1gaiJ56-idqB0NgNqX-9M76DYylyOQ9WZ"
+# Google Drive folder containing pipeline.joblib + label_info.json
+GDRIVE_FOLDER_ID = "1IPpo2yVqlmIWa1XD9Ovsj1RB3bihfMbS"
+
 # ── Helpers ─────────────────────────────────────────────────
 def download_gdrive_folder(folder_id, destination_dir):
     """
-    Download a Google Drive folder using gdown's --folder flag.
-    Returns the path where the folder contents are saved.
+    Download a Google Drive folder and extract files.
+    We look for 'pipeline.joblib' to confirm it's the right folder.
     """
-    # gdown will create a subfolder named after the Google Drive folder
-    # We will move all contents to destination_dir
     with tempfile.TemporaryDirectory() as tmpdir:
         subprocess.run(
             [
@@ -62,13 +57,12 @@ def download_gdrive_folder(folder_id, destination_dir):
                 "-O", tmpdir,
             ],
             check=True,
-            capture_output=False,   # show progress
+            capture_output=False,
         )
-        # The downloaded files are inside tmpdir/<folder_name>/
-        # Find the folder with config.json
+        # Search for the folder that contains pipeline.joblib
         for root, dirs, files in os.walk(tmpdir):
-            if "config.json" in files:
-                # Move everything from root to destination_dir
+            if "pipeline.joblib" in files:
+                # Copy all files to destination_dir
                 for item in os.listdir(root):
                     s = os.path.join(root, item)
                     d = os.path.join(destination_dir, item)
@@ -77,23 +71,21 @@ def download_gdrive_folder(folder_id, destination_dir):
                     else:
                         shutil.copy2(s, d)
                 return destination_dir
-    raise RuntimeError("config.json not found in downloaded folder")
+    raise RuntimeError("pipeline.joblib not found in downloaded folder")
 
 def resolve_model_path():
     """
     Determine the model path.
-    1. Local cached folder
+    1. Local cache (pipeline.joblib)
     2. Download from Google Drive folder
     """
-    # 1. Try local cache (for dev or after first download)
-    local_path = os.path.join(os.getcwd(), "model_cache")
+    local_path = os.path.join(os.getcwd(), "linear_svc_model")
     if os.path.isdir(local_path) and os.path.exists(
-        os.path.join(local_path, "config.json")
+        os.path.join(local_path, "pipeline.joblib")
     ):
         return local_path
 
-    # 2. Download from Google Drive folder
-    st.info("Downloading model folder from Google Drive (this may take a few minutes)...")
+    st.info("Downloading LinearSVC model from Google Drive (few seconds)...")
     with st.spinner("Downloading model..."):
         os.makedirs(local_path, exist_ok=True)
         try:
@@ -106,23 +98,13 @@ def resolve_model_path():
 # ── Model loading (cached) ──────────────────────────────────
 @st.cache_resource
 def load_model(model_path: str):
-    """Load tokenizer, model, and calibration temperature."""
-    tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False, normalization=True)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        model_path, ignore_mismatched_sizes=False
-    )
-    model.eval()
-    model.to(DEVICE)
+    """Load the LinearSVC pipeline and label info."""
+    pipeline = joblib.load(os.path.join(model_path, "pipeline.joblib"))
+    with open(os.path.join(model_path, "label_info.json")) as f:
+        label_info = json.load(f)
+    return pipeline, label_info
 
-    # Try to load calibration temperature
-    cal_path = os.path.join(model_path, "calibration.json")
-    temperature = 1.0
-    if os.path.exists(cal_path):
-        with open(cal_path) as f:
-            temperature = json.load(f)["temperature"]
-    return tokenizer, model, temperature
-
-# ── Tweet cleaning (matches training/inference pipelines) ──
+# ── Tweet cleaning (identical to training) ─────────────────
 def clean_tweet(text: str) -> str:
     text = str(text)
     text = re.sub(r"https?://\S+", "", text)
@@ -135,47 +117,38 @@ def clean_tweet(text: str) -> str:
     return text.lower()
 
 # ── Inference function ─────────────────────────────────────
-def predict(texts, tokenizer, model, temperature=1.0, batch_size=32):
-    """Return list of dicts with label, confidence, and calibrated probabilities."""
+def predict(texts, pipeline, label_info):
+    """
+    Return list of dicts with label, confidence, and pseudo‑probabilities.
+    Uses SVM decision_function → softmax for interpretable output.
+    """
     cleaned = [clean_tweet(t) for t in texts]
+    raw_preds = pipeline.predict(cleaned)          # original labels: -1,0,1,2
+    dec = pipeline.decision_function(cleaned)      # shape (n, 4)
+    # Convert distances to pseudo‑probabilities
+    probs = softmax(dec, axis=1)
+
     results = []
-
-    for i in range(0, len(cleaned), batch_size):
-        batch_raw = texts[i: i + batch_size]
-        batch_cleaned = cleaned[i: i + batch_size]
-
-        enc = tokenizer(
-            batch_cleaned,
-            padding=True,
-            truncation=True,
-            max_length=MAX_LEN,
-            return_tensors="pt",
-        )
-        enc = {k: v.to(DEVICE) for k, v in enc.items()}
-
-        with torch.no_grad():
-            logits = model(**enc).logits.cpu().numpy()
-
-        cal_probs = softmax(logits / temperature, axis=1)
-        pred_ids = np.argmax(cal_probs, axis=1)
-
-        for raw, probs, p_id in zip(batch_raw, cal_probs, pred_ids):
-            results.append({
-                "text": raw,
-                "label_id": int(p_id),
-                "label": LABEL_MAP[int(p_id)],
-                "confidence": float(probs[p_id]),
-                "probs": {LABEL_MAP[k]: float(probs[k]) for k in range(len(LABEL_MAP))},
-            })
+    for i, (raw, prob_row) in enumerate(zip(raw_preds, probs)):
+        model_id = int(label_info["original_to_model"][str(raw)])
+        confidence = prob_row[model_id]
+        results.append({
+            "text": texts[i],
+            "label_id": model_id,
+            "label": LABEL_MAP[model_id],
+            "confidence": float(confidence),
+            "probs": {LABEL_MAP[k]: float(prob_row[k]) for k in range(4)},
+        })
     return results
 
 # ── Sidebar ────────────────────────────────────────────────
 st.sidebar.header("⚙️ Configuration")
 model_path = resolve_model_path()
-st.sidebar.success(f"Model ready: {model_path}")
-tokenizer, model, temperature = load_model(model_path)
+pipeline, label_info = load_model(model_path)
+st.sidebar.success("LinearSVC model loaded ✅")
+st.sidebar.caption("Fast, CPU‑friendly baseline (TF‑IDF + SVM)")
 
-# ── Tabs ───────────────────────────────────────────────────
+# ── Main tabs ──────────────────────────────────────────────
 tab1, tab2, tab3 = st.tabs(["🎯 Single Tweet", "📁 Batch Upload", "📈 Temporal Dashboard"])
 
 with tab1:
@@ -184,12 +157,12 @@ with tab1:
     if st.button("Analyze"):
         if user_input.strip():
             with st.spinner("Classifying..."):
-                res = predict([user_input], tokenizer, model, temperature)[0]
+                res = predict([user_input], pipeline, label_info)[0]
             col1, col2 = st.columns([1, 2])
             with col1:
                 st.markdown(f"**Prediction:** `{res['label']}`")
                 st.metric("Confidence", f"{res['confidence']*100:.1f}%")
-                st.caption("Calibrated probabilities (temperature‑scaled)")
+                st.caption("Pseudo‑probabilities (softmax over SVM scores)")
                 for lbl, prob in res["probs"].items():
                     st.write(f"{lbl}: {prob*100:.1f}%")
             with col2:
@@ -199,7 +172,7 @@ with tab1:
                 colors = [LABEL_COLORS[i] for i in range(len(labels))]
                 ax.barh(labels, values, color=colors)
                 ax.set_xlim(0, 1)
-                ax.set_xlabel("Probability")
+                ax.set_xlabel("Pseudo‑probability")
                 st.pyplot(fig)
         else:
             st.warning("Please enter a tweet.")
@@ -214,7 +187,7 @@ with tab2:
         else:
             if st.button("Run batch inference"):
                 with st.spinner(f"Processing {len(df)} tweets..."):
-                    preds = predict(df["tweet"].astype(str).tolist(), tokenizer, model, temperature)
+                    preds = predict(df["tweet"].astype(str).tolist(), pipeline, label_info)
                 pred_df = pd.DataFrame(preds)
                 out_df = pd.concat([df.reset_index(drop=True), pred_df.drop(columns=["text"])], axis=1)
                 st.success(f"Done! Processed {len(preds)} tweets.")
@@ -242,7 +215,7 @@ with tab3:
 
             @st.cache_data(show_spinner=False)
             def get_predictions(tweets_series):
-                return predict(tweets_series.tolist(), tokenizer, model, temperature)
+                return predict(tweets_series.tolist(), pipeline, label_info)
 
             with st.spinner("Classifying tweets for temporal view..."):
                 preds = get_predictions(df["tweet"].astype(str))
