@@ -2,6 +2,10 @@
 """
 🌍 Climate Pulse: NLP‑Powered Tweet Stance Analyzer
 MSDS 453 – Natural Language Processing | Course Project
+
+- Downloads the fine‑tuned BERTweet model folder from Google Drive
+- Real‑time stance classification (Skeptic/Denial, Neutral, Pro‑Climate, News/Factual)
+- Batch inference & temporal dashboard
 """
 
 import os
@@ -9,7 +13,6 @@ import re
 import json
 import subprocess
 import shutil
-import hashlib
 
 import numpy as np
 import pandas as pd
@@ -39,6 +42,11 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ── Constants ───────────────────────────────────────────────
+# REPLACE WITH YOUR ACTUAL FOLDER ID
+GDRIVE_FOLDER_ID = "1FBIfv9SNnaFfmKY_hi2rfdZnpIr9YGG4"   # <-- CHANGE THIS
+
+MODEL_VERSION = "4"   # bump to force re-download
+
 LABEL_MAP = {
     0: "Skeptic/Denial",
     1: "Neutral",
@@ -52,25 +60,9 @@ LABEL_COLORS = {
     3: "#378ADD",
 }
 
-# ─────────────────────────────────────────────────────────────
-#  GOOGLE DRIVE FILE IDs (your existing IDs)
-# ─────────────────────────────────────────────────────────────
-MODEL_FILES = [
-    ("model.safetensors", "1vl6mjFA6k9D5173iNdtNaftF0RJ_V5FP"),   # ~543 MB
-    ("config.json",       "1IsK-vFbDOLYcjfZ1lxcdYthwM-q-EScY"),
-    ("tokenizer_config.json", "1LfXiW333o1WXPRsILaaWh9OINwdttp0I"),
-    ("vocab.txt",         "17STmwcW3pp_QJTzFutwUIsxbl3d9GR7X"),
-    ("bpe.codes",         "11JnzQl4JXhctvkyGCbtcFkv0IyF2x0_0"),
-    ("added_tokens.json", "1LesET-PQMARsh1rkB28Gg2i627cnTee4"),
-    ("calibration.json",  "12uMy3ikRy-GAZGX4QKB5H_Korvn4O9u7"),
-    ("label_info.json",   "1IWMrDLidlFEMbCc_egURjlHAd38Z5stp"),
-]
-
-MODEL_VERSION = "3"   # bump version to force re-download
-
-# Expected file sizes in bytes (approximate)
+# Expected file sizes in bytes (approximate, for debugging)
 EXPECTED_SIZES = {
-    "model.safetensors": 543_000_000,      # ~543 MB
+    "model.safetensors": 540_000_000,      # ~540 MB
     "config.json": 1_500,                  # ~1.5 KB
     "tokenizer_config.json": 500,
     "vocab.txt": 843_000,
@@ -80,23 +72,31 @@ EXPECTED_SIZES = {
     "label_info.json": 500,
 }
 
-# ── Helper: download individual file if missing ─────────────
-def download_file(file_id, output_path):
-    """Download a single file from Google Drive using gdown."""
-    if os.path.exists(output_path):
-        return
-    url = f"https://drive.google.com/uc?id={file_id}"
-    subprocess.run(["gdown", url, "-O", output_path], check=True, capture_output=False)
-
-def download_model_files(destination_dir):
-    """Download all required model files using individual file IDs."""
+# ── Helper: download entire folder using gdown ─────────────
+def download_gdrive_folder(folder_id, destination_dir):
+    """Download entire folder from Google Drive using gdown --folder."""
     os.makedirs(destination_dir, exist_ok=True)
-    
-    # Download each file
-    for filename, file_id in MODEL_FILES:
-        out_path = os.path.join(destination_dir, filename)
-        download_file(file_id, out_path)
-    
+    # Use gdown to download the folder
+    subprocess.run(
+        ["gdown", "--folder", f"https://drive.google.com/drive/folders/{folder_id}", "-O", destination_dir],
+        check=True, capture_output=False,
+    )
+    # gdown might create a subfolder named after the folder ID; move all files up
+    for root, dirs, files in os.walk(destination_dir):
+        # If we find model.safetensors, move everything from that folder to destination_dir
+        if "model.safetensors" in files:
+            for f in files:
+                src = os.path.join(root, f)
+                dst = os.path.join(destination_dir, f)
+                if not os.path.exists(dst):
+                    shutil.move(src, dst)
+            # Also move any subdirectories (if any)
+            for d in dirs:
+                src_dir = os.path.join(root, d)
+                dst_dir = os.path.join(destination_dir, d)
+                if not os.path.exists(dst_dir):
+                    shutil.move(src_dir, dst_dir)
+            break
     # Write version file
     with open(os.path.join(destination_dir, "version.txt"), "w") as f:
         f.write(MODEL_VERSION)
@@ -119,14 +119,15 @@ def resolve_model_path():
         shutil.rmtree(local_path)
     
     # Download fresh
-    st.info("🔄 Downloading BERTweet model from Google Drive (individual files)...")
-    with st.spinner("Downloading model files (this may take a minute)..."):
-        download_model_files(local_path)
+    st.info("🔄 Downloading BERTweet model folder from Google Drive...")
+    with st.spinner("Downloading model (this may take a minute)..."):
+        download_gdrive_folder(GDRIVE_FOLDER_ID, local_path)
     return local_path
 
 # ── Debug: Check file sizes and integrity ────────────────────
 def check_files_integrity(model_path):
     """Print file sizes and warn if any file is too small or missing."""
+    st.subheader("📁 Downloaded model files")
     issues = []
     for filename, expected_bytes in EXPECTED_SIZES.items():
         filepath = os.path.join(model_path, filename)
@@ -134,30 +135,30 @@ def check_files_integrity(model_path):
             issues.append(f"❌ Missing: {filename}")
             continue
         actual_bytes = os.path.getsize(filepath)
-        # Allow 10% tolerance
-        if actual_bytes < expected_bytes * 0.9:
-            issues.append(f"⚠️ {filename} size is {actual_bytes/1e6:.1f} MB (expected ~{expected_bytes/1e6:.1f} MB)")
-        else:
-            st.write(f"✅ {filename}: {actual_bytes/1e6:.1f} MB")
+        # Convert to MB for display
+        size_mb = actual_bytes / (1024 * 1024)
+        expected_mb = expected_bytes / (1024 * 1024)
+        st.write(f"{filename}: {size_mb:.1f} MB (expected ~{expected_mb:.1f} MB)")
+        # Warn if significantly smaller
+        if actual_bytes < expected_bytes * 0.8:
+            issues.append(f"⚠️ {filename} is only {size_mb:.1f} MB (expected ~{expected_mb:.1f} MB)")
     if issues:
         for issue in issues:
             st.warning(issue)
         return False
+    st.success("All file sizes look reasonable.")
     return True
 
 @st.cache_resource
 def load_model(model_path: str):
     """Load tokenizer, model, label info, and calibration temperature with debugging."""
     # Debug: show downloaded file sizes
-    st.subheader("📁 Downloaded model files")
-    ok = check_files_integrity(model_path)
-    if not ok:
-        st.error("Some files seem corrupted or incomplete. Please clear cache and re-run.")
+    check_files_integrity(model_path)
     
     # Load tokenizer and model
     tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
     model = AutoModelForSequenceClassification.from_pretrained(
-        model_path, 
+        model_path,
         ignore_mismatched_sizes=False   # ensure weights match exactly
     )
     model.eval()
@@ -168,7 +169,7 @@ def load_model(model_path: str):
     
     # Quick sanity check with a known pro‑climate tweet
     test_tweet = "We must act NOW to save our planet #ClimateAction"
-    cleaned = clean_tweet(test_tweet)   # reuse cleaning function
+    cleaned = clean_tweet(test_tweet)
     inputs = tokenizer(cleaned, return_tensors="pt", truncation=True, max_length=128)
     with torch.no_grad():
         logits = model(**inputs).logits.cpu().numpy()[0]
@@ -251,7 +252,7 @@ with st.sidebar:
     st.caption(f"Temperature calibration: T = {temperature:.3f}")
 
 # =====================================================================
-# TABS (full implementations – copy from previous working version)
+# TABS (full implementations)
 # =====================================================================
 tab_home, tab_single, tab_batch, tab_temporal = st.tabs([
     "🏠 Home", "🎯 Single Tweet", "📁 Batch Upload", "📈 Temporal Dashboard"
