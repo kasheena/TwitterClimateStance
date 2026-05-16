@@ -43,7 +43,7 @@ st.markdown("""
 
 # ── Constants ───────────────────────────────────────────────
 # REPLACE WITH YOUR ACTUAL FOLDER ID
-GDRIVE_FOLDER_ID = "1FBIfv9SNnaFfmKY_hi2rfdZnpIr9YGG4"   # <-- CHANGE THIS
+GDRIVE_FOLDER_ID = "18VqGkMzyGDq7IPSxVX8QcR4S6dFEz3EY"   # <-- CHANGE THIS
 
 MODEL_VERSION = "4"   # bump to force re-download
 
