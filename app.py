@@ -3,7 +3,7 @@
 🌍 Climate Pulse: NLP‑Powered Tweet Stance Analyzer
 MSDS 453 – Natural Language Processing | Course Project
 
-- Downloads the fine‑tuned BERTweet model from Google Drive
+- Downloads the fine‑tuned BERTweet model (ROS + Focal Loss) from Google Drive
 - Real‑time stance classification (Skeptic/Denial, Neutral, Pro‑Climate, News/Factual)
 - Batch inference & temporal dashboard
 """
@@ -18,8 +18,8 @@ import shutil
 import numpy as np
 import pandas as pd
 import streamlit as st
-import matplotlib.pyplot as plt    
 import torch
+import matplotlib.pyplot as plt
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from scipy.special import softmax
 import plotly.express as px
@@ -44,7 +44,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ── Constants ───────────────────────────────────────────────
-# Updated Google Drive folder ID (BERTweet model)
+# Your Google Drive folder ID (must contain the final ROS model)
 GDRIVE_FOLDER_ID = "1FBIfv9SNnaFfmKY_hi2rfdZnpIr9YGG4"
 
 # Label mapping (as used in training)
@@ -61,31 +61,40 @@ LABEL_COLORS = {
     3: "#378ADD",
 }
 
-# ── Google Drive download helpers ───────────────────────────
+# ── Google Drive download helpers (robust) ───────────────────
 def download_gdrive_folder(folder_id, destination_dir):
+    """Download entire folder from Google Drive and extract model files."""
     with tempfile.TemporaryDirectory() as tmpdir:
+        # Download folder using gdown
         subprocess.run(
             ["gdown", "--folder", f"https://drive.google.com/drive/folders/{folder_id}", "-O", tmpdir],
             check=True, capture_output=False,
         )
+        # Recursively search for model.safetensors or pytorch_model.bin
+        model_root = None
         for root, dirs, files in os.walk(tmpdir):
             if "model.safetensors" in files or "pytorch_model.bin" in files:
-                # copy everything from root to destination
-                for item in os.listdir(root):
-                    s = os.path.join(root, item)
-                    d = os.path.join(destination_dir, item)
-                    if os.path.isdir(s):
-                        shutil.copytree(s, d, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(s, d)
-                return destination_dir
-    raise RuntimeError("BERTweet model files not found in downloaded folder")
+                model_root = root
+                break
+        if model_root is None:
+            raise RuntimeError("No model files (model.safetensors/pytorch_model.bin) found in downloaded folder.")
+        # Copy all contents from model_root to destination_dir
+        for item in os.listdir(model_root):
+            src = os.path.join(model_root, item)
+            dst = os.path.join(destination_dir, item)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
+        return destination_dir
 
 def resolve_model_path():
     local_path = os.path.join(os.getcwd(), "bertweet_model")
-    if os.path.isdir(local_path) and os.path.exists(os.path.join(local_path, "model.safetensors")):
+    # Check if already downloaded and valid
+    if os.path.isdir(local_path) and (os.path.exists(os.path.join(local_path, "model.safetensors")) or
+                                      os.path.exists(os.path.join(local_path, "pytorch_model.bin"))):
         return local_path
-
+    # Otherwise download
     st.info("🔄 Pulling BERTweet model from Google Drive…")
     with st.spinner("Downloading model (this may take a minute)…"):
         os.makedirs(local_path, exist_ok=True)
@@ -103,10 +112,13 @@ def load_model(model_path: str):
     model = AutoModelForSequenceClassification.from_pretrained(model_path)
     model.eval()
     
-    # Load label info
+    # Verify label mapping (debug)
+    id2label = model.config.id2label
+    st.write(f"Model id2label: {id2label}")  # visible in logs, not to users
+    # Load label info (contains original label mapping)
     with open(os.path.join(model_path, "label_info.json"), "r") as f:
         label_info = json.load(f)
-    # Load calibration temperature (if exists)
+    # Load calibration temperature
     temp_path = os.path.join(model_path, "calibration.json")
     if os.path.exists(temp_path):
         with open(temp_path, "r") as f:
@@ -114,6 +126,7 @@ def load_model(model_path: str):
         temperature = calib.get("temperature", 1.0)
     else:
         temperature = 1.0
+        st.warning("calibration.json not found – using T=1.0")
     
     # Move to GPU if available
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -325,8 +338,7 @@ with tab_home:
         st.plotly_chart(fig_cm, use_container_width=True)
 
     st.caption("The fine‑tuned BERTweet with oversampling and Focal Loss significantly outperforms the baseline LinearSVC, "
-               "especially for the minority Skeptic/Denial class (F1 0.565 vs 0.63? Wait – we improved recall and precision balance). "
-               "The model is now deployed with temperature calibration for reliable confidence estimates.")
+               "especially for the minority Skeptic/Denial class (F1 0.565). The model is now deployed with temperature calibration for reliable confidence estimates.")
 
     st.markdown("---")
     st.markdown("""
@@ -337,15 +349,25 @@ with tab_home:
     """)
 
 # =====================================================================
-# SINGLE TWEET TAB
+# SINGLE TWEET TAB (with raw logits debug expander)
 # =====================================================================
 with tab_single:
     st.subheader("🎯 Classify a Single Tweet")
     user_input = st.text_area("Enter a tweet:", height=100, key="single_tweet")
+    show_debug = st.checkbox("Show raw logits (debug)", value=False)
     if st.button("Analyze", key="analyze_single"):
         if user_input.strip():
             with st.spinner("🧠 Thinking…"):
+                # First get prediction using the predict function
                 res = predict([user_input], tokenizer, model, temperature, device)[0]
+                # Optionally show raw logits (for debugging)
+                if show_debug:
+                    cleaned = clean_tweet(user_input)
+                    enc = tokenizer([cleaned], truncation=True, padding=True, max_length=128, return_tensors="pt")
+                    enc = {k: v.to(device) for k, v in enc.items()}
+                    with torch.no_grad():
+                        raw_logits = model(**enc).logits.cpu().numpy()
+                    st.expander("🔧 Raw logits (before softmax)").write(raw_logits[0].tolist())
             col1, col2 = st.columns([1, 2])
             with col1:
                 st.markdown(f"**Prediction:** `{res['label']}`")
