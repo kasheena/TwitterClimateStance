@@ -1,13 +1,9 @@
-import os
-import json
-import re
-import torch
-import requests
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
+import os, json, re, requests, torch
 from scipy.special import softmax
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
 # ─────────────────────────────────────────────────────────────
-# CONFIG — Google Drive file IDs for the 7 saved files
+# Google Drive file IDs (exactly what you saved)
 # ─────────────────────────────────────────────────────────────
 MODEL_FILES = {
     "config.json":            "1Mo5nLO0gwIrB0ph8DkfNcoOrzcWIpzJd",
@@ -25,87 +21,91 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 # ─────────────────────────────────────────────────────────────
 # Download helper
 # ─────────────────────────────────────────────────────────────
-def download_file(file_id, dest):
+def download_from_drive(file_id, dest):
     if os.path.exists(dest):
         return
     url = f"https://drive.google.com/uc?id={file_id}"
     r = requests.get(url, stream=True)
     with open(dest, "wb") as f:
-        for chunk in r.iter_content(1024 * 1024):
+        for chunk in r.iter_content(8192):
             f.write(chunk)
 
 
 # ─────────────────────────────────────────────────────────────
-# Load model once (fast subsequent inference)
+# Load model exactly as trained
 # ─────────────────────────────────────────────────────────────
 def load_model():
-    # Download files
-    for fname, fid in MODEL_FILES.items():
-        download_file(fid, os.path.join(MODEL_DIR, fname))
+    for name, fid in MODEL_FILES.items():
+        download_from_drive(fid, os.path.join(MODEL_DIR, name))
 
-    # Load label map
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, use_fast=True)
+    model = AutoModelForSequenceClassification.from_pretrained(MODEL_DIR)
+    model.eval()
+
+    with open(os.path.join(MODEL_DIR, "calibration.json")) as f:
+        T = json.load(f)["T"]
+
     with open(os.path.join(MODEL_DIR, "label_info.json")) as f:
         li = json.load(f)
     id2label = {int(k): v for k, v in li["id2label"].items()}
 
-    # Load calibration
-    with open(os.path.join(MODEL_DIR, "calibration.json")) as f:
-        T = json.load(f)["T"]
-
-    # Load tokenizer (from tokenizer.json)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, use_fast=True)
-
-    # Load model
-    model = AutoModelForSequenceClassification.from_pretrained(MODEL_DIR)
-    model.eval()
-
-    return model, tokenizer, id2label, T
-
-
-model, tokenizer, ID2LABEL, TEMP = load_model()
+    return tokenizer, model, T, id2label
 
 
 # ─────────────────────────────────────────────────────────────
 # Same cleaning used in training
 # ─────────────────────────────────────────────────────────────
-def clean(text: str) -> str:
-    text = re.sub(r'https?://\S+|@\w+|\bRT\b', '', text)
-    text = re.sub(r'#(\w+)', r'\1', text)
-    text = text.encode('ascii', 'ignore').decode()
-    return re.sub(r'\s+', ' ', text).strip().lower()
+def clean(t):
+    t = str(t)
+    t = re.sub(r'https?://\S+|@\w+|\bRT\b', '', t)
+    t = re.sub(r'#(\w+)', r'\1', t)
+    t = t.encode('ascii', 'ignore').decode()
+    return re.sub(r'\s+', ' ', t).strip().lower()
 
 
 # ─────────────────────────────────────────────────────────────
-# Inference
+# Prediction with calibration
 # ─────────────────────────────────────────────────────────────
-@torch.no_grad()
-def predict(text: str):
+def predict(text, tok, model, T, id2label):
     text = clean(text)
+    enc = tok(text, return_tensors="pt", truncation=True, max_length=128)
 
-    enc = tokenizer(
-        text,
-        return_tensors="pt",
-        truncation=True,
-        max_length=128
-    )
+    with torch.no_grad():
+        logits = model(**enc).logits.numpy()[0]
 
-    logits = model(**enc).logits[0].numpy()
-    probs = softmax(logits / TEMP)
-
+    probs = softmax(logits / T)
     pred_id = int(probs.argmax())
-    return {
-        "label": ID2LABEL[pred_id],
-        "confidence": float(probs[pred_id]),
-        "probabilities": {
-            ID2LABEL[i]: float(p) for i, p in enumerate(probs)
-        }
-    }
+    return id2label[pred_id], float(probs.max()) * 100
 
 
 # ─────────────────────────────────────────────────────────────
-# Example usage (for testing without UI)
+# Sanity check suite
+# ─────────────────────────────────────────────────────────────
+def sanity_check(tok, model, T, id2label):
+    tests = [
+        ("Climate change is a hoax invented by China", "Skeptic/Denial"),
+        ("Scientists warn about rising sea levels in IPCC", "News/Factual"),
+        ("We must act NOW to save our planet #ClimateAction", "Pro-Climate"),
+        ("I am not sure what to think about global warming", "Neutral"),
+        ("climategate proves the data is manipulated", "Skeptic/Denial"),
+    ]
+
+    print("\n🧪 Sanity check …\n")
+    print(f"{'Tweet':50} {'Predicted':15} {'Expected':15} {'Conf':6}")
+    print("-" * 95)
+
+    for t, exp in tests:
+        pred, conf = predict(t, tok, model, T, id2label)
+        ok = "✓" if pred == exp else "✗"
+        print(f"{t[:50]:50} {pred:15} {exp:15} {conf:5.1f}%  {ok}")
+        assert pred == exp, f"Sanity check failed for: {t}"
+
+    print("\n✅ All sanity checks passed. Model is correct.\n")
+
+
+# ─────────────────────────────────────────────────────────────
+# Main
 # ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    test = "We must act NOW to save our planet #ClimateAction"
-    out = predict(test)
-    print(json.dumps(out, indent=2))
+    tok, model, T, id2label = load_model()
+    sanity_check(tok, model, T, id2label)
