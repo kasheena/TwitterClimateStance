@@ -22,11 +22,9 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 # Download helper
 # ─────────────────────────────────────────────────────────────
 import requests
+import os
 
 def download_from_drive(file_id, dest):
-    if os.path.exists(dest):
-        return
-
     URL = "https://docs.google.com/uc?export=download"
     session = requests.Session()
 
@@ -44,6 +42,12 @@ def download_from_drive(file_id, dest):
         for chunk in response.iter_content(32768):
             if chunk:
                 f.write(chunk)
+
+    # 🔎 Validate file
+    if dest.endswith(".safetensors"):
+        if os.path.getsize(dest) < 100_000_000:   # should be ~500MB
+            os.remove(dest)
+            raise RuntimeError("Downloaded model.safetensors is corrupted (too small)")
 
 # ─────────────────────────────────────────────────────────────
 # Load model exactly as trained
