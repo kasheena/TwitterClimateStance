@@ -1,9 +1,5 @@
-streamlit
-pandas
-numpy
-matplotlib
-plotly
-torch
 transformers
-scipy
-gdown
+torch
+streamlit
+huggingface_hub
+safetensors
