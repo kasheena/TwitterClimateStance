@@ -21,15 +21,29 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 # ─────────────────────────────────────────────────────────────
 # Download helper
 # ─────────────────────────────────────────────────────────────
+import requests
+
 def download_from_drive(file_id, dest):
     if os.path.exists(dest):
         return
-    url = f"https://drive.google.com/uc?id={file_id}"
-    r = requests.get(url, stream=True)
-    with open(dest, "wb") as f:
-        for chunk in r.iter_content(8192):
-            f.write(chunk)
 
+    URL = "https://docs.google.com/uc?export=download"
+    session = requests.Session()
+
+    response = session.get(URL, params={"id": file_id}, stream=True)
+    token = None
+
+    for key, value in response.cookies.items():
+        if key.startswith("download_warning"):
+            token = value
+
+    if token:
+        response = session.get(URL, params={"id": file_id, "confirm": token}, stream=True)
+
+    with open(dest, "wb") as f:
+        for chunk in response.iter_content(32768):
+            if chunk:
+                f.write(chunk)
 
 # ─────────────────────────────────────────────────────────────
 # Load model exactly as trained
